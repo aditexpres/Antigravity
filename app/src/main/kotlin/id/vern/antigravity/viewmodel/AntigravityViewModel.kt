@@ -536,24 +536,40 @@ class AntigravityViewModel : ViewModel() {
         reconcileSelectionWithCatalog(prefs, models)
     }
 
+    private fun isCliModelAvailable(
+        model: CliModel,
+        quota: UserQuotaSummary? = mutableUserQuotaSummary.value
+    ): Boolean {
+        if (!model.isAvailable) return false
+        return quota?.resolveModelAvailability(model.displayName, model.cliId, model.isAvailable) != ModelAvailability.UNAVAILABLE
+    }
+
     private fun reconcileSelectionWithCatalog(prefs: android.content.SharedPreferences, catalog: List<CliModel>) {
         if (catalog.isEmpty()) return
         val currentId = selectedModelCliId.value
-        if (currentId != null && catalog.any { it.cliId == currentId }) return
+        val currentEntry = currentId?.let { id ->
+            catalog.firstOrNull { AgyModelsService.cleanModelId(it.cliId).equals(AgyModelsService.cleanModelId(id), ignoreCase = true) }
+        }
+        if (currentEntry != null && isCliModelAvailable(currentEntry)) return
         val currentName = selectedModel.value
-        val family = catalog.filter { it.displayName == currentName }
+        val family = catalog.filter { it.displayName.equals(currentName, ignoreCase = true) && isCliModelAvailable(it) }
         val adopted = when {
             family.isNotEmpty() -> family.firstOrNull { it.effort.equals(thinkingBudget.value, ignoreCase = true) }
                 ?: family.firstOrNull { it.effort.isEmpty() }
                 ?: family.firstOrNull()
-            currentName.isBlank() -> defaultCatalogEntry(catalog)
-            else -> null
+            else -> defaultCatalogEntry(catalog)
+        }
+        val wasUnavailableFamily = currentName.isNotBlank() && catalog.any {
+            it.displayName.equals(currentName, ignoreCase = true) && !isCliModelAvailable(it)
         }
         settingsPreferencesDelegate.setSelectedModelCliIdDirect(adopted?.cliId)
         val editor = prefs.edit()
         if (adopted != null) {
             editor.putString(KEY_SELECTED_MODEL_CLI_ID, adopted.cliId)
-            if (currentName.isBlank()) {
+            val shouldUpdateFamily = currentName.isBlank() ||
+                !adopted.displayName.equals(currentName, ignoreCase = true) ||
+                (thinkingBudget.value.isBlank() && adopted.effort.isNotBlank())
+            if (shouldUpdateFamily) {
                 settingsPreferencesDelegate.setSelectedModelDirect(adopted.displayName)
                 settingsPreferencesDelegate.setThinkingBudgetDirect(adopted.effort)
                 editor.putString(KEY_SELECTED_MODEL, adopted.displayName)
@@ -561,17 +577,27 @@ class AntigravityViewModel : ViewModel() {
             }
         } else {
             editor.remove(KEY_SELECTED_MODEL_CLI_ID)
+            if (wasUnavailableFamily) {
+                settingsPreferencesDelegate.setSelectedModelDirect("")
+                settingsPreferencesDelegate.setThinkingBudgetDirect("")
+                editor.remove(KEY_SELECTED_MODEL).remove(KEY_THINKING_BUDGET)
+            }
         }
         editor.apply()
         addLog("Model", "CLI catalog changed; stored model id reconciled to ${adopted?.cliId ?: "(CLI default)"}")
     }
 
-    private fun defaultCatalogEntry(catalog: List<CliModel> = mutableCliModels.value): CliModel? {
+    private fun defaultCatalogEntry(
+        catalog: List<CliModel> = mutableCliModels.value,
+        quota: UserQuotaSummary? = mutableUserQuotaSummary.value
+    ): CliModel? {
         if (catalog.isEmpty()) return null
-        return catalog.firstOrNull { it.isDefault }
-            ?: catalog.firstOrNull { it.effort.equals("High", ignoreCase = true) }
-            ?: catalog.firstOrNull { it.effort.isEmpty() }
-            ?: catalog.firstOrNull()
+        val eligible = catalog.filter { isCliModelAvailable(it, quota) }.ifEmpty { catalog.filter { it.isAvailable } }
+        if (eligible.isEmpty()) return null
+        return eligible.firstOrNull { it.isDefault }
+            ?: eligible.firstOrNull { it.effort.equals("High", ignoreCase = true) }
+            ?: eligible.firstOrNull { it.effort.isEmpty() }
+            ?: eligible.firstOrNull()
     }
 
     fun refreshUserQuota(context: Context) {
@@ -589,11 +615,21 @@ class AntigravityViewModel : ViewModel() {
 
                 refreshCliModels(context)
                 val currentSelected = selectedModel.value
+                val currentCliId = selectedModelCliId.value
+                val cliEntry = mutableCliModels.value.firstOrNull {
+                    (!currentCliId.isNullOrBlank() && AgyModelsService.cleanModelId(it.cliId).equals(AgyModelsService.cleanModelId(currentCliId), ignoreCase = true)) ||
+                        it.displayName.equals(currentSelected, ignoreCase = true)
+                }
 
-                val currentAvailability = quota?.availableModels?.firstOrNull { it.matches(currentSelected) }?.availability ?: ModelAvailability.UNKNOWN
+                val currentAvailability = if (currentSelected.isBlank() && currentCliId.isNullOrBlank()) {
+                    ModelAvailability.UNKNOWN
+                } else {
+                    quota?.resolveModelAvailability(currentSelected, currentCliId, cliEntry?.isAvailable)
+                        ?: if (cliEntry?.isAvailable == false) ModelAvailability.UNAVAILABLE else ModelAvailability.UNKNOWN
+                }
                 if (currentAvailability == ModelAvailability.UNAVAILABLE) {
 
-                    val fallback = defaultCatalogEntry()
+                    val fallback = defaultCatalogEntry(mutableCliModels.value, quota)
                     settingsPreferencesDelegate.setSelectedModelDirect(fallback?.displayName ?: "")
                     settingsPreferencesDelegate.setSelectedModelCliIdDirect(fallback?.cliId)
                     settingsPreferencesDelegate.setThinkingBudgetDirect(fallback?.effort ?: "")
@@ -618,6 +654,9 @@ class AntigravityViewModel : ViewModel() {
                     }
                     addLog("Model", fallbackMsg)
                     Toast.makeText(context, fallbackMsg, Toast.LENGTH_SHORT).show()
+                } else if (currentSelected.isBlank() && mutableCliModels.value.isNotEmpty()) {
+                    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    reconcileSelectionWithCatalog(prefs, mutableCliModels.value)
                 }
                 if (quota?.modelsFetchFailed == true || (quota == null && tier == null)) {
                     mutableQuotaErrorMessage.value = context.getString(R.string.quota_models_load_failed)
@@ -1980,11 +2019,40 @@ class AntigravityViewModel : ViewModel() {
                     }
 
                     val model = selectedModel.value
-                    val thinking = thinkingBudget.value
+                    var effectiveThinking = thinkingBudget.value
                     val outputSb = StringBuilder()
 
                     val rawCliId = selectedModelCliId.value?.trim().orEmpty()
-                    val cliId = AgyModelsService.cleanModelId(rawCliId)
+                    var cliId = AgyModelsService.cleanModelId(rawCliId)
+                    val currentQuota = mutableUserQuotaSummary.value
+                    val currentCatalog = mutableCliModels.value
+                    val matchingCliEntry = currentCatalog.firstOrNull {
+                        (cliId.isNotBlank() && AgyModelsService.cleanModelId(it.cliId).equals(cliId, ignoreCase = true)) ||
+                            (cliId.isBlank() && it.displayName.equals(model, ignoreCase = true))
+                    }
+                    val isCurrentModelUnavailable =
+                        (matchingCliEntry != null && !isCliModelAvailable(matchingCliEntry, currentQuota)) ||
+                            (model.isNotBlank() &&
+                                currentQuota?.resolveModelAvailability(model, cliId.ifBlank { null }) == ModelAvailability.UNAVAILABLE)
+                    if (isCurrentModelUnavailable) {
+                        val fallbackEntry = defaultCatalogEntry(currentCatalog, currentQuota)
+                        if (fallbackEntry != null) {
+                            cliId = AgyModelsService.cleanModelId(fallbackEntry.cliId)
+                            effectiveThinking = fallbackEntry.effort
+                            settingsPreferencesDelegate.setSelectedModelDirect(fallbackEntry.displayName)
+                            settingsPreferencesDelegate.setSelectedModelCliIdDirect(fallbackEntry.cliId)
+                            settingsPreferencesDelegate.setThinkingBudgetDirect(fallbackEntry.effort)
+                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                .putString(KEY_SELECTED_MODEL, fallbackEntry.displayName)
+                                .putString(KEY_SELECTED_MODEL_CLI_ID, fallbackEntry.cliId)
+                                .putString(KEY_THINKING_BUDGET, fallbackEntry.effort)
+                                .apply()
+                            addLog("Model", "Switched unavailable model '$model' to '${fallbackEntry.displayName}'")
+                        } else {
+                            cliId = ""
+                            effectiveThinking = ""
+                        }
+                    }
                     val priorCliSession = convIdToCliSessionId[convId]
 
                     addLog("Agent", "Turn started: prompt='${prompt.take(120)}', attachments=${attachments.size}, model='${cliId.ifEmpty { "default" }}'")
@@ -2549,10 +2617,41 @@ class AntigravityViewModel : ViewModel() {
                                 context = context,
                                 prompt = currentPrompt,
                                 cliModelId = cliId.ifBlank { null },
-                                thinkingEffort = thinkingBudget.value,
+                                thinkingEffort = effectiveThinking,
                                 sessionToResume = sessionToResume,
                                 workingDir = validWsDir,
                                 conversationId = convId,
+                                onSessionCatalogResolved = { modelsObj, appliedModelId, fallbackUsed ->
+                                    val acpParsed = modelsObj?.let { AgyModelsService.parseAcpModelsObject(it) }.orEmpty()
+                                    val mergedCatalog = if (acpParsed.isNotEmpty()) {
+                                        AgyModelsService.mergeWithAcpModels(mutableCliModels.value, acpParsed).also { merged ->
+                                            mutableCliModels.value = merged
+                                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                                .putString(KEY_CLI_MODELS_JSON, AgyModelsService.encodeCliModels(merged))
+                                                .putLong(KEY_CLI_MODELS_FETCHED_AT, System.currentTimeMillis())
+                                                .apply()
+                                        }
+                                    } else {
+                                        mutableCliModels.value
+                                    }
+                                    if (fallbackUsed && !appliedModelId.isNullOrBlank()) {
+                                        val cleanApplied = AgyModelsService.cleanModelId(appliedModelId)
+                                        val appliedModel = mergedCatalog.firstOrNull {
+                                            AgyModelsService.cleanModelId(it.cliId).equals(cleanApplied, ignoreCase = true)
+                                        } ?: AgyModelsService.cliModelFromBackendEntry(cleanApplied, null)
+                                        if (appliedModel != null) {
+                                            settingsPreferencesDelegate.setSelectedModelDirect(appliedModel.displayName)
+                                            settingsPreferencesDelegate.setSelectedModelCliIdDirect(appliedModel.cliId)
+                                            settingsPreferencesDelegate.setThinkingBudgetDirect(appliedModel.effort)
+                                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                                .putString(KEY_SELECTED_MODEL, appliedModel.displayName)
+                                                .putString(KEY_SELECTED_MODEL_CLI_ID, appliedModel.cliId)
+                                                .putString(KEY_THINKING_BUDGET, appliedModel.effort)
+                                                .apply()
+                                            addLog("Model", "Model fallback applied for account: ${appliedModel.displayName}")
+                                        }
+                                    }
+                                },
                                 onOutputLine = onAgyLine
                             ).let { acpCode ->
                                 if (acpCode == EngineExecutor.ACP_UNAVAILABLE) {
@@ -2790,12 +2889,21 @@ class AntigravityViewModel : ViewModel() {
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val eligibleModels = mutableCliModels.value.filter { isCliModelAvailable(it) }
+                val selectedId = selectedModelCliId.value
+                val safeFallbackId = selectedId?.takeIf { id ->
+                    val entry = mutableCliModels.value.firstOrNull {
+                        AgyModelsService.cleanModelId(it.cliId).equals(AgyModelsService.cleanModelId(id), ignoreCase = true)
+                    }
+                    entry?.let { isCliModelAvailable(it) }
+                        ?: (mutableUserQuotaSummary.value?.resolveModelAvailability(selectedModel.value, id) != ModelAvailability.UNAVAILABLE)
+                }
                 val generated = ConversationTitleGenerator.generateContextualTitle(
                     context = context,
                     userPrompt = userPrompt,
                     assistantResponse = assistantResponse,
-                    availableModels = mutableCliModels.value,
-                    fallbackModelId = selectedModelCliId.value
+                    availableModels = eligibleModels,
+                    fallbackModelId = safeFallbackId
                 ) ?: return@launch
 
                 val currentStoredTitle = conversationHistory.value.firstOrNull { it.id == convId }?.title

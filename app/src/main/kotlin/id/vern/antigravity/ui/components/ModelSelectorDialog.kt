@@ -89,7 +89,8 @@ data class DisplayAiModel(
 
     val efforts: List<String> = emptyList(),
 
-    val descriptionRes: Int? = null
+    val descriptionRes: Int? = null,
+    val isAvailable: Boolean = true
 ) {
 
     fun cliIdFor(effort: String?): String? {
@@ -103,6 +104,17 @@ data class DisplayAiModel(
         if (effortCliIds.isEmpty()) return cliId
         return effortCliIds.entries.firstOrNull { it.key.equals(effort, ignoreCase = true) }?.value
     }
+
+    fun defaultEffortFor(preferredEffort: String?): String {
+        if (efforts.isEmpty()) return ""
+        if (!preferredEffort.isNullOrBlank()) {
+            efforts.firstOrNull { it.equals(preferredEffort, ignoreCase = true) }?.let { return it }
+        }
+        if (preferredEffort.isNullOrBlank() && cliId != null) return ""
+        return efforts.firstOrNull { it.equals("High", ignoreCase = true) }
+            ?: efforts.firstOrNull { it.equals("Medium", ignoreCase = true) }
+            ?: efforts.first()
+    }
 }
 
 fun List<CliModel>.toDisplayAiModels(): List<DisplayAiModel> {
@@ -110,10 +122,13 @@ fun List<CliModel>.toDisplayAiModels(): List<DisplayAiModel> {
     forEach { grouped.getOrPut(it.displayName) { mutableListOf() }.add(it) }
     return grouped.values.map { variants ->
         val first = variants.first()
-        val bare = variants.firstOrNull { it.effort.isEmpty() }
-        val effortCliIds = variants.filter { it.effort.isNotEmpty() }
+        val familyAvailable = variants.any { it.isAvailable }
+        val effectiveVariants = variants.filter { it.isAvailable }.ifEmpty { variants }
+        val bare = effectiveVariants.firstOrNull { it.effort.isEmpty() }
+        val effortCliIds = effectiveVariants.filter { it.effort.isNotEmpty() }
             .associate { it.effort to it.cliId }
-        val provider = first.provider.ifBlank { AgyModelsService.providerForDisplayName(first.displayName) }
+        val provider = first.provider.takeIf { it.isNotBlank() && !it.equals("Other", ignoreCase = true) }
+            ?: AgyModelsService.providerForDisplayName(first.displayName, first.cliId)
         DisplayAiModel(
             id = first.displayName,
             name = first.displayName,
@@ -138,7 +153,8 @@ fun List<CliModel>.toDisplayAiModels(): List<DisplayAiModel> {
                     AgyModelsService.EFFORT_LEVELS.indexOfFirst { it.equals(effort, ignoreCase = true) }
                         .let { index -> if (index >= 0) index else Int.MAX_VALUE }
                 }.thenBy { it.lowercase() }
-            )
+            ),
+            isAvailable = familyAvailable
         )
     }
 }
@@ -150,7 +166,7 @@ internal fun getModelQuotaPercentage(
     if (summary == null) return Pair(null, null)
 
     // 1. Find matching model in availableModels
-    val matchingAvail = summary.availableModels.firstOrNull { it.matches(modelId) }
+    val matchingAvail = summary.bestMatchingModel(modelId)
 
     // 2. Find the model's group from server
     val ownerGroup = summary.groups.firstOrNull { group ->
@@ -293,19 +309,20 @@ fun ModelSelectorDialog(
                                 model.name.equals(selectedModel, ignoreCase = true) ||
                                 model.cliId == selectedModel ||
                                 model.effortCliIds.values.contains(selectedModel)
-                        val quotaModel = remember(model.id, userQuotaSummary) {
-                            userQuotaSummary?.availableModels?.firstOrNull { it.matches(model.id) }
+                        val representativeCliId = model.cliId ?: model.effortCliIds.values.firstOrNull()
+                        val quotaModel = remember(model.id, representativeCliId, userQuotaSummary) {
+                            userQuotaSummary?.bestMatchingModel(model.id, representativeCliId)
                         }
                         val (quotaPct, quotaSubtext) = remember(model.id, userQuotaSummary) {
                             getModelQuotaPercentage(model.id, userQuotaSummary)
                         }
 
-                        val modelAvailability = quotaModel?.availability
-                            ?: if (userQuotaSummary != null && userQuotaSummary.availableModels.isNotEmpty()) {
-                                ModelAvailability.UNAVAILABLE
-                            } else {
-                                ModelAvailability.UNKNOWN
-                            }
+                        val modelAvailability = if (!model.isAvailable) {
+                            ModelAvailability.UNAVAILABLE
+                        } else {
+                            userQuotaSummary?.resolveModelAvailability(model.id, representativeCliId, true)
+                                ?: ModelAvailability.AVAILABLE
+                        }
                         val isAvailableForAccount = modelAvailability != ModelAvailability.UNAVAILABLE
 
                         Card(
@@ -322,7 +339,8 @@ fun ModelSelectorDialog(
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     if (isAvailableForAccount) {
-                                        onModelSelected(model.id, selectedThinking, model.cliIdFor(selectedThinking))
+                                        val resolvedEffort = model.defaultEffortFor(selectedThinking)
+                                        onModelSelected(model.id, resolvedEffort, model.cliIdFor(resolvedEffort))
                                     } else {
                                         Toast.makeText(
                                             context,

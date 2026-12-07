@@ -986,7 +986,7 @@ fun ChatInputBar(
                         val resolvedModelName = if (selectedModel.isNotBlank()) {
                             selectedModel
                         } else {
-                            availableModels.firstOrNull()?.displayName.orEmpty()
+                            (availableModels.firstOrNull { it.isAvailable } ?: availableModels.firstOrNull())?.displayName.orEmpty()
                         }
                         val pillText = when {
                             resolvedModelName.isBlank() -> ""

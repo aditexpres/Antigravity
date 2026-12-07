@@ -189,7 +189,7 @@ class SettingsPreferencesDelegate {
         userQuotaSummary: UserQuotaSummary?,
         onLog: (String, String) -> Unit
     ) {
-        val availability = userQuotaSummary?.availableModels?.firstOrNull { it.matches(model) }?.availability ?: ModelAvailability.UNKNOWN
+        val availability = userQuotaSummary?.resolveModelAvailability(model, cliId) ?: ModelAvailability.UNKNOWN
 
         if (availability == ModelAvailability.UNAVAILABLE) {
             val unavailMsg = context.getString(R.string.model_toast_not_available, model)

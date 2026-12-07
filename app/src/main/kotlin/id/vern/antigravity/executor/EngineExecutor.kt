@@ -6,8 +6,12 @@ import id.vern.antigravity.gateway.GatewayTokenStore
 import id.vern.antigravity.install.BootstrapInstaller
 import id.vern.antigravity.oauth.AuthModeStore
 import id.vern.antigravity.oauth.OAuthManager
+import id.vern.antigravity.service.AgyModelsService
 import id.vern.antigravity.util.AppLogger
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -556,15 +560,17 @@ object EngineExecutor {
             return resolveAcpModelFallback(raw)
         }
 
-        // Reasoning is bound to the model: the only candidate is the exact
-        // requested ID when the session's availableModels contains it. No
-        // derived, family-prefix, or effort-substituted IDs are ever
-        // constructed. When the exact ID is absent the result is empty and
-        // the caller stops with a clear error instead of silently running
-        // a different reasoning variant.
-        return availableIds.firstOrNull { it.equals(raw, ignoreCase = true) }
-            ?.let { listOf(it) }
-            ?: emptyList()
+        // Reasoning is bound to the model: match exact requested ID first,
+        // or exact -tiered-normalized match (preserving family and effort).
+        availableIds.firstOrNull { it.equals(raw, ignoreCase = true) }
+            ?.let { return listOf(it) }
+
+        val cleanRaw = AgyModelsService.cleanModelId(raw)
+        if (cleanRaw.isNotEmpty()) {
+            availableIds.firstOrNull { AgyModelsService.cleanModelId(it).equals(cleanRaw, ignoreCase = true) }
+                ?.let { return listOf(it) }
+        }
+        return emptyList()
     }
 
     // === ACP MODEL FALLBACK (isolated point) ===
@@ -582,16 +588,7 @@ object EngineExecutor {
         return listOf(raw)
     }
 
-    suspend fun executeAgyAcpTurn(
-        context: Context,
-        prompt: String,
-        cliModelId: String? = null,
-        thinkingEffort: String? = null,
-        sessionToResume: String? = null,
-        workingDir: File? = null,
-        conversationId: String = DEFAULT_PROCESS_KEY,
-        onOutputLine: (String, Boolean) -> Unit
-    ): Int = withContext(Dispatchers.IO) {
+    private fun createAcpProcessBuilder(context: Context, workingDir: File?): ProcessBuilder? {
         healEnvironment(context)
 
         val filesDir = context.filesDir
@@ -618,7 +615,7 @@ object EngineExecutor {
 
         val canRunDirect = ldBin.exists() && agyBin.exists()
         if (!canRunDirect && !usrBinAgy.exists()) {
-            return@withContext ACP_UNAVAILABLE
+            return null
         }
 
         try {
@@ -729,6 +726,106 @@ object EngineExecutor {
             val geminiApiKey = AuthModeStore.getGeminiApiKey(context)
             if (geminiApiKey.isNotBlank()) env["GEMINI_API_KEY"] = geminiApiKey
         }
+        return pb
+    }
+
+    suspend fun queryAcpAvailableModels(
+        context: Context,
+        timeoutMs: Long = 12_000L
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        val pb = createAcpProcessBuilder(context, null) ?: return@withContext null
+        val homeDir = File(context.filesDir, "home").apply { mkdirs() }
+        val process = try {
+            pb.start()
+        } catch (_: Exception) {
+            return@withContext null
+        }
+
+        val stderrThread = Thread {
+            try {
+                process.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true; start() }
+
+        val watchdog = CoroutineScope(Dispatchers.IO).launch {
+            delay(timeoutMs)
+            try { process.destroyForcibly() } catch (_: Exception) {}
+        }
+
+        return@withContext try {
+            val writer = BufferedWriter(OutputStreamWriter(process.outputStream, Charsets.UTF_8))
+            val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
+
+            fun sendRpc(id: Int, method: String, params: JSONObject) {
+                val req = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("method", method)
+                    put("params", params)
+                }
+                writer.write(req.toString())
+                writer.newLine()
+                writer.flush()
+            }
+
+            fun readUntilResponse(expectedId: Int): JSONObject? {
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val trimmed = line?.trim().orEmpty()
+                    if (!trimmed.startsWith("{")) continue
+                    val msg = try { JSONObject(trimmed) } catch (_: Exception) { continue }
+                    if (msg.has("id") && msg.optInt("id", -1) == expectedId) {
+                        return msg
+                    }
+                }
+                return null
+            }
+
+            sendRpc(1, "initialize", JSONObject().apply {
+                put("protocolVersion", 1)
+                put("clientCapabilities", JSONObject())
+            })
+            val initResp = readUntilResponse(1)
+            if (initResp == null || initResp.has("error")) {
+                return@withContext null
+            }
+
+            sendRpc(2, "session/new", JSONObject().apply {
+                put("cwd", homeDir.absolutePath)
+                put("mcpServers", JSONArray())
+            })
+            val sessionResp = readUntilResponse(2)
+            if (sessionResp == null || sessionResp.has("error")) {
+                return@withContext null
+            }
+            sessionResp.optJSONObject("result")?.optJSONObject("models")
+        } catch (_: Exception) {
+            null
+        } finally {
+            watchdog.cancel()
+            try { process.outputStream.close() } catch (_: Exception) {}
+            try { process.inputStream.close() } catch (_: Exception) {}
+            try { process.destroyForcibly() } catch (_: Exception) {}
+            try { stderrThread.join(200) } catch (_: Exception) {}
+        }
+    }
+
+    suspend fun executeAgyAcpTurn(
+        context: Context,
+        prompt: String,
+        cliModelId: String? = null,
+        thinkingEffort: String? = null,
+        sessionToResume: String? = null,
+        workingDir: File? = null,
+        conversationId: String = DEFAULT_PROCESS_KEY,
+        onSessionCatalogResolved: ((modelsObj: JSONObject?, appliedModelId: String?, fallbackUsed: Boolean) -> Unit)? = null,
+        onOutputLine: (String, Boolean) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
+        val pb = createAcpProcessBuilder(context, workingDir) ?: return@withContext ACP_UNAVAILABLE
+
+        val filesDir = context.filesDir
+        val homeDir = File(filesDir, "home").apply { mkdirs() }
+        val targetCwd = if (workingDir != null && workingDir.exists() && workingDir.isDirectory) workingDir else homeDir
 
         val process = try {
             pb.start()
@@ -956,26 +1053,31 @@ object EngineExecutor {
             }.toString(), false)
 
             // 3. Select model if specified, resolving against ACP availableModels
-            if (!cliModelId.isNullOrBlank()) {
-                val sessionResult = sessionResp.optJSONObject("result")
+            val sessionResult = sessionResp.optJSONObject("result")
+            val modelsObj = sessionResult?.optJSONObject("models")
+            if (cliModelId.isNullOrBlank()) {
+                onSessionCatalogResolved?.invoke(
+                    modelsObj,
+                    modelsObj?.optString("currentModelId")?.takeIf { it.isNotBlank() },
+                    false
+                )
+            } else {
                 val candidates = resolveAcpModelCandidates(cliModelId, thinkingEffort, sessionResult)
-                if (candidates.isEmpty()) {
-                    if (AuthModeStore.isGeminiKeyMode(context)) {
-                        val sessionModelIds = mutableListOf<String>()
-                        val availArr = sessionResult?.optJSONObject("models")?.optJSONArray("availableModels")
-                        if (availArr != null) {
-                            for (i in 0 until availArr.length()) {
-                                val id = availArr.optJSONObject(i)?.optString("modelId")?.trim().orEmpty()
-                                if (id.isNotEmpty()) sessionModelIds.add(id)
-                            }
+                if (candidates.isEmpty() && AuthModeStore.isGeminiKeyMode(context)) {
+                    val sessionModelIds = mutableListOf<String>()
+                    val availArr = modelsObj?.optJSONArray("availableModels")
+                    if (availArr != null) {
+                        for (i in 0 until availArr.length()) {
+                            val id = availArr.optJSONObject(i)?.optString("modelId")?.trim().orEmpty()
+                            if (id.isNotEmpty()) sessionModelIds.add(id)
                         }
-                        AppLogger.d("EngineExecutor", "ACP catalog has no candidate for Gemini key mode model $cliModelId; session availableModels=$sessionModelIds; falling back to the print path")
-                        return@withContext ACP_UNAVAILABLE
                     }
-                    onOutputLine("No verified ACP model candidate matches the selected model: $cliModelId", true)
-                    return@withContext 1
+                    AppLogger.d("EngineExecutor", "ACP catalog has no candidate for Gemini key mode model $cliModelId; session availableModels=$sessionModelIds; falling back to the print path")
+                    return@withContext ACP_UNAVAILABLE
                 }
+
                 var modelApplied = false
+                var appliedCandidate: String? = null
                 for (candidate in candidates) {
                     sendRpc(nextId, "session/set_model", JSONObject().apply {
                         put("sessionId", activeSessionId)
@@ -984,12 +1086,81 @@ object EngineExecutor {
                     val setModelResp = readUntilResponse(nextId++)
                     if (setModelResp != null && !setModelResp.has("error")) {
                         modelApplied = true
+                        appliedCandidate = candidate
                         break
                     }
                 }
-                if (!modelApplied) {
-                    onOutputLine("ACP session/set_model rejected the selected model: $cliModelId", true)
-                    return@withContext ACP_UNAVAILABLE
+                if (modelApplied) {
+                    onSessionCatalogResolved?.invoke(modelsObj, appliedCandidate, false)
+                } else {
+                    val sessionAvailableIds = mutableListOf<String>()
+                    val availArr = modelsObj?.optJSONArray("availableModels")
+                    if (availArr != null) {
+                        for (i in 0 until availArr.length()) {
+                            val id = availArr.optJSONObject(i)?.optString("modelId")?.trim().orEmpty()
+                            if (id.isNotEmpty()) sessionAvailableIds.add(id)
+                        }
+                    }
+                    val sessionCurrentId = modelsObj?.optString("currentModelId")?.trim().orEmpty()
+
+                    if (!AuthModeStore.isGeminiKeyMode(context) && (sessionAvailableIds.isNotEmpty() || sessionCurrentId.isNotBlank())) {
+                        val fallbackCandidates = linkedSetOf<String>()
+                        val isRestrictedCodename: (String) -> Boolean = { id ->
+                            val lower = id.lowercase()
+                            lower.contains("neon") || lower.contains("carbon") || lower.contains("argon")
+                        }
+                        val effortLower = thinkingEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                        if (effortLower != null) {
+                            sessionAvailableIds.firstOrNull { id ->
+                                id.lowercase().endsWith("-$effortLower") && !isRestrictedCodename(id)
+                            }?.let { fallbackCandidates.add(it) }
+                        }
+                        if (sessionCurrentId.isNotBlank() && (sessionAvailableIds.isEmpty() || sessionAvailableIds.any { it.equals(sessionCurrentId, ignoreCase = true) })) {
+                            fallbackCandidates.add(sessionCurrentId)
+                        }
+                        sessionAvailableIds.firstOrNull { !isRestrictedCodename(it) }?.let { fallbackCandidates.add(it) }
+                        sessionAvailableIds.firstOrNull()?.let { fallbackCandidates.add(it) }
+
+                        var fallbackApplied = false
+                        var chosenFallback: String? = null
+                        for (fb in fallbackCandidates) {
+                            if (sessionCurrentId.isNotBlank() && fb.equals(sessionCurrentId, ignoreCase = true)) {
+                                fallbackApplied = true
+                                chosenFallback = fb
+                                break
+                            }
+                            sendRpc(nextId, "session/set_model", JSONObject().apply {
+                                put("sessionId", activeSessionId)
+                                put("modelId", fb)
+                            })
+                            val setFbResp = readUntilResponse(nextId++)
+                            if (setFbResp != null && !setFbResp.has("error")) {
+                                fallbackApplied = true
+                                chosenFallback = fb
+                                break
+                            }
+                        }
+                        if (!fallbackApplied && sessionCurrentId.isNotBlank()) {
+                            fallbackApplied = true
+                            chosenFallback = sessionCurrentId
+                        }
+                        if (fallbackApplied) {
+                            AppLogger.i("EngineExecutor", "Selected model '$cliModelId' unavailable for this account; using verified ACP fallback '$chosenFallback'")
+                            onSessionCatalogResolved?.invoke(modelsObj, chosenFallback, true)
+                        } else if (candidates.isEmpty()) {
+                            onOutputLine("No verified ACP model candidate matches the selected model: $cliModelId", true)
+                            return@withContext 1
+                        } else {
+                            onOutputLine("ACP session/set_model rejected the selected model: $cliModelId", true)
+                            return@withContext ACP_UNAVAILABLE
+                        }
+                    } else if (candidates.isEmpty()) {
+                        onOutputLine("No verified ACP model candidate matches the selected model: $cliModelId", true)
+                        return@withContext 1
+                    } else {
+                        onOutputLine("ACP session/set_model rejected the selected model: $cliModelId", true)
+                        return@withContext ACP_UNAVAILABLE
+                    }
                 }
             }
 

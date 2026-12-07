@@ -1,5 +1,6 @@
 package id.vern.antigravity.data
 
+import id.vern.antigravity.service.AgyModelsService
 import id.vern.antigravity.service.CliModel
 
 data class QuotaBucket(
@@ -87,7 +88,64 @@ data class UserQuotaSummary(
     val description: String? = null,
     val modelsFetchFailed: Boolean = false,
     val pickerModels: List<CliModel> = emptyList()
-)
+) {
+    fun matchingModels(query: String, cliId: String? = null): List<AvailableModelInfo> {
+        val cleanCliId = cliId?.trim()?.takeIf { it.isNotEmpty() }?.let { AgyModelsService.cleanModelId(it) }
+        return availableModels.filter { avail ->
+            val cleanAvailId = AgyModelsService.cleanModelId(avail.modelId)
+            (cliId != null && (avail.modelId.equals(cliId, ignoreCase = true) ||
+                (!cleanCliId.isNullOrEmpty() && cleanAvailId.equals(cleanCliId, ignoreCase = true)))) ||
+                (query.isNotBlank() && avail.matches(query)) ||
+                (!cliId.isNullOrBlank() && avail.matches(cliId))
+        }
+    }
+
+    fun bestMatchingModel(query: String, cliId: String? = null): AvailableModelInfo? {
+        val matches = matchingModels(query, cliId)
+        if (matches.isEmpty()) return null
+        val cleanCliId = cliId?.trim()?.takeIf { it.isNotEmpty() }?.let { AgyModelsService.cleanModelId(it) }
+        return matches.sortedWith(
+            compareBy<AvailableModelInfo>(
+                {
+                    when (it.availability) {
+                        ModelAvailability.AVAILABLE -> 0
+                        ModelAvailability.UNKNOWN -> 1
+                        ModelAvailability.UNAVAILABLE -> 2
+                    }
+                },
+                {
+                    when {
+                        cliId != null && it.modelId.equals(cliId, ignoreCase = true) -> 0
+                        !cleanCliId.isNullOrEmpty() && AgyModelsService.cleanModelId(it.modelId).equals(cleanCliId, ignoreCase = true) -> 1
+                        else -> 2
+                    }
+                },
+                { if (it.remainingFraction != null) 0 else 1 }
+            )
+        ).firstOrNull()
+    }
+
+    fun resolveModelAvailability(
+        query: String,
+        cliId: String? = null,
+        cliModelAvailable: Boolean? = null
+    ): ModelAvailability {
+        if (cliModelAvailable == false) return ModelAvailability.UNAVAILABLE
+        val matches = matchingModels(query, cliId)
+        if (matches.isNotEmpty()) {
+            return when {
+                matches.any { it.availability == ModelAvailability.AVAILABLE } -> ModelAvailability.AVAILABLE
+                matches.all { it.availability == ModelAvailability.UNAVAILABLE } -> ModelAvailability.UNAVAILABLE
+                else -> ModelAvailability.UNKNOWN
+            }
+        }
+        return when {
+            cliModelAvailable == true -> ModelAvailability.AVAILABLE
+            !modelsFetchFailed && availableModels.isNotEmpty() -> ModelAvailability.UNAVAILABLE
+            else -> ModelAvailability.UNKNOWN
+        }
+    }
+}
 
 data class TierInfo(
     val id: String = "",

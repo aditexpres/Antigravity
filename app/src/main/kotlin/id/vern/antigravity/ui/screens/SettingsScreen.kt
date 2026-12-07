@@ -2016,30 +2016,32 @@ fun ModelsAndUsageSettingsPage(
                     cliModels
                         .filter { AgyModelsService.isRealAiModel(it.cliId, it.displayName) }
                         .map { cli ->
-                            val matchingAvail = availableModels.firstOrNull { avail ->
-                                avail.modelId.equals(cli.cliId, ignoreCase = true) ||
-                                avail.displayName.equals(cli.label, ignoreCase = true) ||
-                                avail.displayName.equals(cli.displayName, ignoreCase = true) ||
-                                avail.matches(cli.cliId) ||
-                                avail.matches(cli.displayName)
-                            }
+                            val matchingAvail = userQuotaSummary?.bestMatchingModel(cli.displayName, cli.cliId)
                             val pct = matchingAvail?.percentage
                                 ?: getModelQuotaPercentage(cli.cliId, userQuotaSummary).first
                                 ?: getModelQuotaPercentage(cli.displayName, userQuotaSummary).first
                             val resetT = matchingAvail?.resetTime ?: run {
+                                val cleanCliId = AgyModelsService.cleanModelId(cli.cliId)
                                 val ownerGroup = userQuotaSummary?.groups?.firstOrNull { g ->
-                                    g.modelIds.contains(cli.cliId) ||
+                                    g.modelIds.any { it.equals(cli.cliId, ignoreCase = true) || AgyModelsService.cleanModelId(it).equals(cleanCliId, ignoreCase = true) } ||
                                     g.sharedModels.any { shared ->
                                         id.vern.antigravity.data.AvailableModelInfo.normalizeForMatch(shared) == id.vern.antigravity.data.AvailableModelInfo.normalizeForMatch(cli.displayName)
                                     }
                                 }
                                 ownerGroup?.buckets?.firstOrNull()?.resetTime
                             }
-                            val availStatus = matchingAvail?.availability ?: ModelAvailability.AVAILABLE
+                            val availStatus = if (!cli.isAvailable) {
+                                ModelAvailability.UNAVAILABLE
+                            } else {
+                                userQuotaSummary?.resolveModelAvailability(cli.displayName, cli.cliId, true)
+                                    ?: ModelAvailability.AVAILABLE
+                            }
+                            val resolvedProvider = cli.provider.takeIf { it.isNotBlank() && !it.equals("Other", ignoreCase = true) }
+                                ?: AgyModelsService.providerForDisplayName(cli.displayName, cli.cliId).ifBlank { "Google" }
                             AvailableModelInfo(
                                 modelId = cli.cliId,
                                 displayName = cli.label.ifBlank { cli.displayName },
-                                provider = cli.provider.ifBlank { AgyModelsService.providerForDisplayName(cli.displayName).ifBlank { "Google" } },
+                                provider = resolvedProvider,
                                 remainingFraction = pct?.let { it / 100.0 },
                                 resetTime = resetT,
                                 availability = availStatus

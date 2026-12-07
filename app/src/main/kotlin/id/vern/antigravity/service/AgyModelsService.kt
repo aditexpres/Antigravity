@@ -3,6 +3,7 @@ package id.vern.antigravity.service
 import android.content.Context
 import android.util.Log
 import id.vern.antigravity.executor.EngineExecutor
+import id.vern.antigravity.oauth.AuthModeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,7 +20,8 @@ data class CliModel(
     val provider: String,
     val effort: String = "",
 
-    val isDefault: Boolean = false
+    val isDefault: Boolean = false,
+    val isAvailable: Boolean = true
 )
 
 data class CliModelsResult(
@@ -70,11 +72,20 @@ object AgyModelsService {
         return true
     }
 
-    fun providerForDisplayName(displayName: String): String = when {
-        displayName.contains("claude", ignoreCase = true) || displayName.contains("anthropic", ignoreCase = true) -> "Anthropic"
-        displayName.contains("gpt", ignoreCase = true) || displayName.contains("openai", ignoreCase = true) -> "OpenAI"
-        displayName.contains("gemini", ignoreCase = true) || displayName.contains("google", ignoreCase = true) -> "Google"
-        else -> ""
+    fun providerForDisplayName(displayName: String, modelId: String = ""): String {
+        val hay = "$displayName $modelId"
+        return when {
+            hay.contains("claude", ignoreCase = true) || hay.contains("anthropic", ignoreCase = true) -> "Anthropic"
+            hay.contains("gpt", ignoreCase = true) || hay.contains("openai", ignoreCase = true) -> "OpenAI"
+            hay.contains("gemini", ignoreCase = true) ||
+                hay.contains("google", ignoreCase = true) ||
+                hay.contains("neon", ignoreCase = true) ||
+                hay.contains("carbon", ignoreCase = true) ||
+                hay.contains("argon", ignoreCase = true) ||
+                hay.contains("hydrogen", ignoreCase = true) ||
+                hay.contains("orchestrator", ignoreCase = true) -> "Google"
+            else -> ""
+        }
     }
 
     fun normalizeEffort(raw: String?): String? {
@@ -118,6 +129,7 @@ object AgyModelsService {
             obj.put("provider", m.provider)
             obj.put("effort", m.effort)
             obj.put("isDefault", m.isDefault)
+            obj.put("isAvailable", m.isAvailable)
             arr.put(obj)
         }
         return arr.toString()
@@ -139,7 +151,8 @@ object AgyModelsService {
                         label = obj.optString("label").ifBlank { displayName },
                         provider = obj.optString("provider"),
                         effort = obj.optString("effort"),
-                        isDefault = obj.optBoolean("isDefault")
+                        isDefault = obj.optBoolean("isDefault"),
+                        isAvailable = obj.optBoolean("isAvailable", true)
                     )
                 )
             }
@@ -147,6 +160,43 @@ object AgyModelsService {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    fun parseAcpModelsObject(modelsObj: JSONObject): List<CliModel> {
+        val cleanCurrentId = cleanModelId(modelsObj.optString("currentModelId").trim())
+        val availArr = modelsObj.optJSONArray("availableModels") ?: return emptyList()
+        val parsed = mutableListOf<CliModel>()
+        for (i in 0 until availArr.length()) {
+            val entry = availArr.optJSONObject(i) ?: continue
+            val model = jsonToModel(entry) ?: continue
+            val isCur = cleanCurrentId.isNotBlank() &&
+                cleanModelId(model.cliId).equals(cleanCurrentId, ignoreCase = true)
+            parsed.add(model.copy(isAvailable = true, isDefault = isCur || model.isDefault))
+        }
+        return parsed.filter { isRealAiModel(it.cliId, it.displayName) }.distinctBy { it.cliId }
+    }
+
+    fun mergeWithAcpModels(cliCatalog: List<CliModel>, acpModels: List<CliModel>): List<CliModel> {
+        if (acpModels.isEmpty()) return cliCatalog
+        if (cliCatalog.isEmpty()) return acpModels
+        val allowedCleanIds = acpModels.map { cleanModelId(it.cliId).lowercase() }.toSet()
+        val defaultCleanId = acpModels.firstOrNull { it.isDefault }?.let { cleanModelId(it.cliId).lowercase() }
+        val merged = mutableListOf<CliModel>()
+        val seenCleanIds = HashSet<String>()
+        for (m in cliCatalog) {
+            val clean = cleanModelId(m.cliId).lowercase()
+            seenCleanIds.add(clean)
+            val avail = clean in allowedCleanIds
+            val def = if (defaultCleanId != null) clean == defaultCleanId else (m.isDefault && avail)
+            merged.add(m.copy(isAvailable = avail, isDefault = def))
+        }
+        for (acp in acpModels) {
+            val clean = cleanModelId(acp.cliId).lowercase()
+            if (seenCleanIds.add(clean)) {
+                merged.add(acp)
+            }
+        }
+        return merged
     }
 
     suspend fun fetchCliModels(context: Context, force: Boolean = false): CliModelsResult = withContext(Dispatchers.IO) {
@@ -178,12 +228,19 @@ object AgyModelsService {
                     ?: CliModelsResult(error = "engine-busy")
             }
 
+            val acpModels = if (!AuthModeStore.isGeminiKeyMode(context)) {
+                EngineExecutor.queryAcpAvailableModels(context)?.let { parseAcpModelsObject(it) }.orEmpty()
+            } else {
+                emptyList()
+            }
+
             val json = runCliQuery(context, listOf("--output-format", "json", "models"))
             if (json.exitCode == 0) {
                 val fromJson = parseModelsJson(json.stdout).filter { isRealAiModel(it.cliId, it.displayName) }
                 if (fromJson.isNotEmpty()) {
-                    Log.i(TAG, "Loaded ${fromJson.size} models from `agy --output-format json models`")
-                    val res = CliModelsResult(models = fromJson)
+                    val merged = mergeWithAcpModels(fromJson, acpModels)
+                    Log.i(TAG, "Loaded ${merged.size} models from `agy --output-format json models` (acp=${acpModels.size})")
+                    val res = CliModelsResult(models = merged)
                     cachedModelsResult = res
                     lastQueryTimeMs = System.currentTimeMillis()
                     return@withContext res
@@ -202,8 +259,9 @@ object AgyModelsService {
             if (!isTimedOut && text.exitCode == 0) {
                 val fromText = parseModelsText(text.stdout).filter { isRealAiModel(it.cliId, it.displayName) }
                 if (fromText.isNotEmpty()) {
-                    Log.i(TAG, "Loaded ${fromText.size} models from `agy models`")
-                    val res = CliModelsResult(models = fromText)
+                    val merged = mergeWithAcpModels(fromText, acpModels)
+                    Log.i(TAG, "Loaded ${merged.size} models from `agy models` (acp=${acpModels.size})")
+                    val res = CliModelsResult(models = merged)
                     cachedModelsResult = res
                     lastQueryTimeMs = System.currentTimeMillis()
                     return@withContext res
@@ -211,6 +269,14 @@ object AgyModelsService {
                 Log.w(TAG, "Unparseable `agy models` output: ${text.stdout.take(300)}")
             } else if (!isTimedOut) {
                 Log.w(TAG, "Text model query exited ${text.exitCode}: ${text.stderrTail}")
+            }
+
+            if (acpModels.isNotEmpty()) {
+                Log.i(TAG, "Loaded ${acpModels.size} models directly from ACP catalog")
+                val res = CliModelsResult(models = acpModels)
+                cachedModelsResult = res
+                lastQueryTimeMs = System.currentTimeMillis()
+                return@withContext res
             }
 
             Log.w(TAG, "Could not load model list from the Antigravity CLI")
@@ -346,7 +412,7 @@ object AgyModelsService {
             "MODEL_PROVIDER_GOOGLE", "Google" -> "Google"
             "MODEL_PROVIDER_ANTHROPIC", "Anthropic" -> "Anthropic"
             "MODEL_PROVIDER_OPENAI", "OpenAI" -> "OpenAI"
-            else -> providerForDisplayName(displayName).ifBlank { "Other" }
+            else -> providerForDisplayName(displayName, rawId).ifBlank { "Other" }
         }
         val cleanedRawName = cleanDisplayName(rawName.trim())
         return CliModel(
@@ -491,7 +557,7 @@ object AgyModelsService {
             val idEffort = effortSuffixOf(cleanId)
             val effort = normalizeEffort(labelEffort) ?: idEffort ?: ""
             val label = if (!explicitLabel.isNullOrBlank()) cleanDisplayName(explicitLabel) else if (effort.isNotEmpty()) "$displayName ($effort)" else displayName
-            val provider = providerForDisplayName(displayName).ifBlank { "Other" }
+            val provider = providerForDisplayName(displayName, cleanId).ifBlank { "Other" }
 
             parsed.add(
                 CliModel(

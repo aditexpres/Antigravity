@@ -376,15 +376,23 @@ object CloudCodeQuotaService {
     }
 
     private val COMMON_GROUP_WORDS = setOf("and", "or", "models", "model", "quota", "group", "the", "for", "limits", "limit")
+    private val VERSION_TOKEN_MATCH_REGEX = Regex("^\\d+(?:\\.\\d+)*$")
+    private val NON_DISTINCTIVE_GROUP_WORDS = setOf(
+        "gemini", "google", "ai", "pro", "ultra", "plus", "free", "standard", "tier", "plan", "preview"
+    )
 
     private fun groupMatchScore(modelId: String, modelTitle: String, modelProvider: String, groupName: String, groupDesc: String): Int {
+        val cleanTitle = modelTitle.replace(EFFORT_TITLE_REGEX, "").trim()
+        val cleanId = AgyModelsService.cleanModelId(modelId)
         if (groupDesc.isNotBlank()) {
             val cleanDesc = groupDesc.lowercase()
             if (modelTitle.isNotBlank() && cleanDesc.contains(modelTitle.lowercase())) return 100
+            if (cleanTitle.isNotBlank() && cleanDesc.contains(cleanTitle.lowercase())) return 100
             if (modelId.isNotBlank() && cleanDesc.contains(modelId.lowercase())) return 100
+            if (cleanId.isNotBlank() && cleanDesc.contains(cleanId.lowercase())) return 100
         }
 
-        val mWords = (modelTitle.lowercase() + " " + modelId.lowercase())
+        val mWords = (cleanTitle.lowercase() + " " + cleanId.lowercase())
             .split(Regex("[^a-zA-Z0-9.]+"))
             .filter { it.isNotBlank() }
             .toSet()
@@ -394,18 +402,25 @@ object CloudCodeQuotaService {
             .filter { it.isNotBlank() && it !in COMMON_GROUP_WORDS }
             .toSet()
 
-        val provMatch = modelProvider.isNotBlank() && groupName.contains(modelProvider, ignoreCase = true)
+        val provMatch = modelProvider.isNotBlank() && (
+            groupName.contains(modelProvider, ignoreCase = true) ||
+            (modelProvider.equals("Google", ignoreCase = true) && groupName.contains("gemini", ignoreCase = true))
+        )
         val overlap = mWords.intersect(gWords)
-        if (overlap.isEmpty() && !provMatch) return 0
 
-        val distinctiveGWords = gWords - setOf("gemini", "google")
+        val distinctiveGWords = gWords.filterNot { word ->
+            word in NON_DISTINCTIVE_GROUP_WORDS || VERSION_TOKEN_MATCH_REGEX.matches(word)
+        }.toSet()
         if (distinctiveGWords.isNotEmpty()) {
-            if ((distinctiveGWords.intersect(mWords)).isEmpty()) {
+            if (distinctiveGWords.intersect(mWords).isEmpty()) {
                 return 0
             }
         }
 
-        var score = overlap.size * 10
+        val meaningfulOverlap = overlap.filterNot { VERSION_TOKEN_MATCH_REGEX.matches(it) && distinctiveGWords.isEmpty() }
+        if (meaningfulOverlap.isEmpty() && !provMatch) return 0
+
+        var score = meaningfulOverlap.size * 10
         if (provMatch) score += 5
         return score
     }
@@ -537,7 +552,8 @@ object CloudCodeQuotaService {
             }
 
             for (cli in decodedCliModels) {
-                val prov = cli.provider.ifBlank { AgyModelsService.providerForDisplayName(cli.displayName).ifBlank { "Google" } }
+                val prov = cli.provider.takeIf { it.isNotBlank() && !it.equals("Other", ignoreCase = true) }
+                    ?: AgyModelsService.providerForDisplayName(cli.displayName, cli.cliId).ifBlank { "Google" }
                 associateModel(cli.cliId, cli.displayName, prov)
             }
 
@@ -565,7 +581,9 @@ object CloudCodeQuotaService {
                 val byProvider = unassignedModelsWithQuota.groupBy { modelProviderName(it.third) }
                 for ((prov, list) in byProvider) {
                     val groupDisplayName = if (prov.equals("Google", ignoreCase = true)) "Gemini Models" else "$prov Models"
-                    val groupModelIds = list.map { it.first }.toSet()
+                    val groupModelIds = list.flatMap { listOf(it.first, AgyModelsService.cleanModelId(it.first)) }
+                        .filter { it.isNotBlank() }
+                        .toSet()
                     val groupSharedTitles = list.map { it.second.replace(EFFORT_TITLE_REGEX, "").trim() }.filter { it.isNotBlank() }.distinct()
 
                     var minRem: Double? = null
@@ -650,6 +668,11 @@ object CloudCodeQuotaService {
             // 5. Build availableModels using server group associations & per-model quotaInfo
             val availableModels = mutableListOf<AvailableModelInfo>()
             val seenIds = HashSet<String>()
+            val seenCleanIds = HashSet<String>()
+            val acpDisallowedCleanIds = decodedCliModels
+                .filter { !it.isAvailable }
+                .map { AgyModelsService.cleanModelId(it.cliId).lowercase() }
+                .toSet()
 
             if (modelsMap != null) {
                 for (k in orderedIds) {
@@ -657,15 +680,18 @@ object CloudCodeQuotaService {
                     val mObj = modelsMap.optJSONObject(k) ?: continue
                     val title = modelTitle(mObj, k)
                     if (!AgyModelsService.isRealAiModel(k, title)) continue
+                    val cleanK = AgyModelsService.cleanModelId(k)
+                    seenCleanIds.add(cleanK.lowercase())
                     val tag = mObj.optString("tagTitle", "")
                     val prov = modelProviderName(mObj)
 
-                    val ownerGroup = finalGroupsList.firstOrNull { it.modelIds.contains(k) }
-                        ?: finalGroupsList.firstOrNull { group ->
-                            group.sharedModels.any { shared ->
-                                AvailableModelInfo.normalizeForMatch(shared) == AvailableModelInfo.normalizeForMatch(title)
-                            }
+                    val ownerGroup = finalGroupsList.firstOrNull { group ->
+                        group.modelIds.any { it.equals(k, ignoreCase = true) || AgyModelsService.cleanModelId(it).equals(cleanK, ignoreCase = true) }
+                    } ?: finalGroupsList.firstOrNull { group ->
+                        group.sharedModels.any { shared ->
+                            AvailableModelInfo.normalizeForMatch(shared) == AvailableModelInfo.normalizeForMatch(title)
                         }
+                    }
 
                     val qi = mObj.optJSONObject("quotaInfo")
                     val qiReset = qi?.optString("resetTime")?.takeIf { it.isNotBlank() }
@@ -678,6 +704,9 @@ object CloudCodeQuotaService {
                     val rem = qiRem ?: ownerGroup?.buckets?.firstOrNull()?.remainingFraction
                     val resetT = qiReset ?: ownerGroup?.buckets?.firstOrNull()?.resetTime
 
+                    val isDisallowedByServerOrAcp = tag.equals("Unavailable", ignoreCase = true) ||
+                        cleanK.lowercase() in acpDisallowedCleanIds
+
                     availableModels.add(
                         AvailableModelInfo(
                             modelId = k,
@@ -685,7 +714,7 @@ object CloudCodeQuotaService {
                             provider = prov,
                             remainingFraction = rem,
                             resetTime = resetT,
-                            availability = if (tag.equals("Unavailable", ignoreCase = true)) ModelAvailability.UNAVAILABLE else ModelAvailability.AVAILABLE,
+                            availability = if (isDisallowedByServerOrAcp) ModelAvailability.UNAVAILABLE else ModelAvailability.AVAILABLE,
                             groupName = ownerGroup?.displayName
                         )
                     )
@@ -693,24 +722,27 @@ object CloudCodeQuotaService {
             }
 
             for (cli in decodedCliModels) {
-                if (cli.cliId.isBlank() || !seenIds.add(cli.cliId)) continue
+                val cleanCliId = AgyModelsService.cleanModelId(cli.cliId)
+                if (cli.cliId.isBlank() || !seenIds.add(cli.cliId) || !seenCleanIds.add(cleanCliId.lowercase())) continue
                 if (!AgyModelsService.isRealAiModel(cli.cliId, cli.displayName)) continue
-                val prov = cli.provider.ifBlank { AgyModelsService.providerForDisplayName(cli.displayName).ifBlank { "Google" } }
+                val prov = cli.provider.takeIf { it.isNotBlank() && !it.equals("Other", ignoreCase = true) }
+                    ?: AgyModelsService.providerForDisplayName(cli.displayName, cli.cliId).ifBlank { "Google" }
 
-                val ownerGroup = finalGroupsList.firstOrNull { it.modelIds.contains(cli.cliId) }
-                    ?: finalGroupsList.firstOrNull { group ->
-                        group.sharedModels.any { shared ->
-                            AvailableModelInfo.normalizeForMatch(shared) == AvailableModelInfo.normalizeForMatch(cli.displayName)
-                        }
+                val ownerGroup = finalGroupsList.firstOrNull { group ->
+                    group.modelIds.any { it.equals(cli.cliId, ignoreCase = true) || AgyModelsService.cleanModelId(it).equals(cleanCliId, ignoreCase = true) }
+                } ?: finalGroupsList.firstOrNull { group ->
+                    group.sharedModels.any { shared ->
+                        AvailableModelInfo.normalizeForMatch(shared) == AvailableModelInfo.normalizeForMatch(cli.displayName)
                     }
+                }
 
                 val rem = ownerGroup?.buckets?.firstOrNull()?.remainingFraction
                 val resetT = ownerGroup?.buckets?.firstOrNull()?.resetTime
 
-                val resolvedAvailability = if (finalGroupsList.isNotEmpty() && ownerGroup == null) {
-                    ModelAvailability.UNAVAILABLE
-                } else {
-                    ModelAvailability.AVAILABLE
+                val resolvedAvailability = when {
+                    !cli.isAvailable -> ModelAvailability.UNAVAILABLE
+                    !modelsFetchFailed && finalGroupsList.isNotEmpty() && ownerGroup == null -> ModelAvailability.UNAVAILABLE
+                    else -> ModelAvailability.AVAILABLE
                 }
 
                 availableModels.add(
@@ -795,34 +827,7 @@ object CloudCodeQuotaService {
             }
 
             if (!respStr.isNullOrBlank() && respStr.contains("\"groups\"")) {
-                try {
-                    if (sc != null) {
-                        val urlM = URL("https://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/GetAvailableModels")
-                        val connM = urlM.openConnection() as HttpsURLConnection
-                        connM.sslSocketFactory = sc.socketFactory
-                        connM.hostnameVerifier = allHostsValid
-                        connM.requestMethod = "POST"
-                        connM.doOutput = true
-                        connM.connectTimeout = 4000
-                        connM.readTimeout = 4000
-                        connM.setRequestProperty("Content-Type", "application/json")
-                        connM.setRequestProperty("x-codeium-csrf-token", activeCsrf)
-                        connM.setRequestProperty("Connect-Protocol-Version", "1")
-
-                        OutputStreamWriter(connM.outputStream).use { it.write("{\"forceRefresh\": true}"); it.flush() }
-
-                        val codeM = connM.responseCode
-                        if (codeM in 200..299) {
-                            modelsRespStr = connM.inputStream.bufferedReader().use { it.readText() }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Local server candidate $port GetAvailableModels failed: ${e.message}")
-                }
-
-                if (modelsRespStr.isNullOrBlank()) {
-                    modelsRespStr = queryLocalEndpointViaCurl(port, activeCsrf, "GetAvailableModels", "{\"forceRefresh\": true}", context)
-                }
+                modelsRespStr = queryLocalAvailableModels(port, activeCsrf, context)
 
                 var modelsFetchFailed = false
                 if (modelsRespStr.isNullOrBlank() && context != null) {
@@ -847,6 +852,52 @@ object CloudCodeQuotaService {
                     persistEndpoint(port, activeCsrf, context)
                     return summary
                 }
+            }
+        }
+        return null
+    }
+
+    private fun queryLocalAvailableModels(port: Int, csrf: String, context: Context? = null): String? {
+        var modelsRespStr: String? = null
+        val sc = cachedSslContext
+        val allHostsValid = HostnameVerifier { _, _ -> true }
+        try {
+            if (sc != null) {
+                val urlM = URL("https://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/GetAvailableModels")
+                val connM = urlM.openConnection() as HttpsURLConnection
+                connM.sslSocketFactory = sc.socketFactory
+                connM.hostnameVerifier = allHostsValid
+                connM.requestMethod = "POST"
+                connM.doOutput = true
+                connM.connectTimeout = 4000
+                connM.readTimeout = 4000
+                connM.setRequestProperty("Content-Type", "application/json")
+                connM.setRequestProperty("x-codeium-csrf-token", csrf)
+                connM.setRequestProperty("Connect-Protocol-Version", "1")
+
+                OutputStreamWriter(connM.outputStream).use { it.write("{\"forceRefresh\": true}"); it.flush() }
+
+                val codeM = connM.responseCode
+                if (codeM in 200..299) {
+                    modelsRespStr = connM.inputStream.bufferedReader().use { it.readText() }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Local server candidate $port GetAvailableModels failed: ${e.message}")
+        }
+
+        if (modelsRespStr.isNullOrBlank()) {
+            modelsRespStr = queryLocalEndpointViaCurl(port, csrf, "GetAvailableModels", "{\"forceRefresh\": true}", context)
+        }
+        return modelsRespStr?.takeIf { it.isNotBlank() }
+    }
+
+    private fun fetchModelsFromLocalLanguageServer(context: Context?): String? {
+        val candidates = getCandidateEndpoints(context)
+        for ((port, csrf) in candidates) {
+            val resp = queryLocalAvailableModels(port, csrf, context)
+            if (!resp.isNullOrBlank()) {
+                return resp
             }
         }
         return null
@@ -986,15 +1037,17 @@ object CloudCodeQuotaService {
                 ?: return null
             val normalizedQuotaJson = convertAgyUsageJsonToQuotaSummary(raw) ?: return null
 
-            var modelsRespStr: String? = null
-            try {
-                OAuthManager.refreshTokenIfNeeded(context)
-                val token = OAuthManager.getAccessToken(context)
-                if (!token.isNullOrBlank()) {
-                    modelsRespStr = makePostRequestWithFallback(MODELS_PATH, token)
+            var modelsRespStr: String? = fetchModelsFromLocalLanguageServer(context)
+            if (modelsRespStr.isNullOrBlank()) {
+                try {
+                    OAuthManager.refreshTokenIfNeeded(context)
+                    val token = OAuthManager.getAccessToken(context)
+                    if (!token.isNullOrBlank()) {
+                        modelsRespStr = makePostRequestWithFallback(MODELS_PATH, token)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Optional fetchAvailableModels during CLI /usage failed: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Optional fetchAvailableModels during CLI /usage failed: ${e.message}")
             }
 
             val summary = parseQuotaSummaryResponse(

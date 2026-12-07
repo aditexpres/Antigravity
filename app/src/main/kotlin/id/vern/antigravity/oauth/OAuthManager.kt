@@ -265,10 +265,14 @@ migrations:  {
             conn.readTimeout = 10000
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
 
-            val postData = "client_id=" + URLEncoder.encode(CLIENT_ID, "UTF-8") +
-                    "&client_secret=" + URLEncoder.encode(BuildConfig.OAUTH_CLIENT_SECRET, "UTF-8") +
-                    "&refresh_token=" + URLEncoder.encode(refreshToken, "UTF-8") +
-                    "&grant_type=refresh_token"
+            val postSb = StringBuilder()
+                .append("client_id=").append(URLEncoder.encode(CLIENT_ID, "UTF-8"))
+            if (BuildConfig.OAUTH_CLIENT_SECRET.isNotBlank()) {
+                postSb.append("&client_secret=").append(URLEncoder.encode(BuildConfig.OAUTH_CLIENT_SECRET, "UTF-8"))
+            }
+            postSb.append("&refresh_token=").append(URLEncoder.encode(refreshToken, "UTF-8"))
+                .append("&grant_type=refresh_token")
+            val postData = postSb.toString()
 
             OutputStreamWriter(conn.outputStream).use { it.write(postData); it.flush() }
 
@@ -957,7 +961,9 @@ migrations:  {
 
             val bodySb = StringBuilder()
             bodySb.append("client_id=").append(URLEncoder.encode(CLIENT_ID, "UTF-8"))
-            bodySb.append("&client_secret=").append(URLEncoder.encode(BuildConfig.OAUTH_CLIENT_SECRET, "UTF-8"))
+            if (BuildConfig.OAUTH_CLIENT_SECRET.isNotBlank()) {
+                bodySb.append("&client_secret=").append(URLEncoder.encode(BuildConfig.OAUTH_CLIENT_SECRET, "UTF-8"))
+            }
             bodySb.append("&code=").append(URLEncoder.encode(code, "UTF-8"))
             bodySb.append("&grant_type=authorization_code")
             bodySb.append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"))
