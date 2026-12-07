@@ -1145,7 +1145,7 @@ object EngineExecutor {
                             chosenFallback = sessionCurrentId
                         }
                         if (fallbackApplied) {
-                            AppLogger.i("EngineExecutor", "Selected model '$cliModelId' unavailable for this account; using verified ACP fallback '$chosenFallback'")
+                            AppLogger.d("EngineExecutor", "Selected model '$cliModelId' unavailable for this account; using verified ACP fallback '$chosenFallback'")
                             onSessionCatalogResolved?.invoke(modelsObj, chosenFallback, true)
                         } else if (candidates.isEmpty()) {
                             onOutputLine("No verified ACP model candidate matches the selected model: $cliModelId", true)
